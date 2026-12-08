@@ -6,7 +6,9 @@ import { probeDepositRoom } from "./capacity.js";
 import { createClients, type Clients } from "./chain.js";
 import { loadConfig, type KeeperConfig } from "./config.js";
 import { autoHalt, checkGuardrails, logAlerts, type GuardrailConfig } from "./monitor.js";
+import { appendObserveRow, buildObserveRow, buildProposal, saveProposal } from "./observe.js";
 import { plan } from "./planner.js";
+import { startAdminServer } from "./server.js";
 import { loadState, saveState } from "./state.js";
 import type { SourceState } from "./types.js";
 
@@ -36,11 +38,14 @@ async function tick(
   if (guard.alerts.length > 0) logAlerts(guard.alerts);
   const critical = guard.alerts.some((alert) => alert.severity === "critical");
   if (critical) {
-    if (process.env.AUTO_HALT !== "0") {
+    // 默认只告警不动手；必须显式 AUTO_HALT=1 且处于 auto 模式才会真的拉闸
+    if (config.autoHalt && !config.dryRun) {
       await autoHalt(publicClient, walletClient, vault, guard.alerts);
+    } else {
+      console.log("  （未开自动熔断，仅告警；需要自动拉闸请设 AUTO_HALT=1 并使用 auto 模式）");
     }
-    console.log("  发现严重异常，本轮不再调仓");
-    return;
+    // 重要：告警不等于跳过后面的采集。继续读数、继续写观测，只是本轮不建议也不执行。
+    console.log("  本轮建议与执行已暂停，但仍会采集数据");
   }
   lastSeenTotalAssets = guard.totalAssets;
 
@@ -93,9 +98,15 @@ async function tick(
 
     // 优先用链上直接利率，拿不到再退回两次快照的观测值
     const onchain = known?.apyOverrideBps === undefined ? await onchainApyBps(publicClient, address, apyContext) : null;
-    const apyBps = known?.apyOverrideBps ?? onchain ?? observed;
+    const rawApy = known?.apyOverrideBps ?? onchain ?? observed;
+    // 明显不现实的读数（例如老适配器算出 50% 年化）按 0 处理，否则会污染排序与建议
+    const implausible = rawApy > config.maxPlausibleApyBps;
+    const apyBps = implausible ? 0 : rawApy;
     const label = known?.label ?? `${address.slice(0, 6)}…${address.slice(-4)}`;
 
+    if (implausible) {
+      console.log(`  ${label}: APY ${(rawApy / 100).toFixed(2)}% 超出合理范围，本轮按 0 计`);
+    }
     if (room === 0n) console.log(`  ${label}: 上游已满，本轮不再存入`);
 
     sources.push({
@@ -126,14 +137,66 @@ async function tick(
     console.log("  无需调仓");
   }
 
+  // --- 采集：每轮都把「看到的」和「建议的」写进观测日志，供后台看趋势 ---
+  {
+    try {
+      const row = buildObserveRow({
+        vault,
+        decimals,
+        totalAssets,
+        idle,
+        sources,
+        targets: result.targets,
+        policy: config.policy,
+        minApyDeltaBps: config.minApyDeltaBps,
+        recommendsRebalance: result.calls.length > 0,
+      });
+      await appendObserveRow(config.observeFile, row, config.observeMaxRows);
+    } catch (cause) {
+      console.log(`  观测写入失败: ${String(cause).slice(0, 120)}`);
+    }
+  }
+
+  // --- 建议：propose 模式下把本轮方案落盘，等人在后台确认，绝不自动执行 ---
+  if (config.mode === "propose" && !critical && result.calls.length > 0) {
+    const proposal = buildProposal({
+      vault,
+      decimals,
+      totalAssets,
+      idle,
+      sources,
+      targets: result.targets,
+      policy: config.policy,
+      notes: result.notes,
+    });
+    if (proposal) {
+      try {
+        await saveProposal(config.proposalFile, proposal);
+        console.log(
+          `  建议方案已存盘 id=${proposal.id} 预计加权 APY ${(proposal.currentBlendedApyBps / 100).toFixed(2)}% -> ${(
+            proposal.proposedBlendedApyBps / 100
+          ).toFixed(2)}%，单池最高占比 ${(proposal.maxShareAfterBps / 100).toFixed(1)}%`,
+        );
+        for (const reason of proposal.reasons.slice(0, 6)) console.log(`    · ${reason}`);
+      } catch (cause) {
+        console.log(`  建议方案写入失败: ${String(cause).slice(0, 120)}`);
+      }
+    }
+  }
+
   const gain = totalAssets > accounted ? totalAssets - accounted : 0n;
   const shouldHarvest =
     config.harvestThresholdBps > 0 &&
     accounted > 0n &&
     gain * 10_000n >= accounted * BigInt(config.harvestThresholdBps);
 
-  if (config.dryRun) {
-    console.log("  dry-run，不发送交易");
+  if (config.dryRun || critical) {
+    const label = critical
+      ? "护栏告警，本轮不执行"
+      : config.mode === "propose"
+        ? "propose 模式，仅出建议不执行"
+        : "dry-run，不发送交易";
+    console.log(`  ${label}`);
     await saveState(config.stateFile, state);
     return;
   }
@@ -142,19 +205,22 @@ async function tick(
   const account = walletClient.account;
 
   // 维护 ERC4626 适配器的份额价采样，poke 的链上年化靠它们
-  for (const address of onchainSources as Address[]) {
-    try {
-      const { request } = await publicClient.simulateContract({
-        account,
-        address,
-        abi: recordAbi,
-        functionName: "record",
-      });
-      const hash = await walletClient.writeContract(request);
-      await publicClient.waitForTransactionReceipt({ hash });
-      console.log(`  record tx: ${hash}`);
-    } catch {
-      /* 不支持 record 或未到采样间隔，跳过 */
+  // 默认关闭：采样也是交易，只在显式 WRITE_SAMPLES=1 时执行
+  if (config.writeSamples) {
+    for (const address of onchainSources as Address[]) {
+      try {
+        const { request } = await publicClient.simulateContract({
+          account,
+          address,
+          abi: recordAbi,
+          functionName: "record",
+        });
+        const hash = await walletClient.writeContract(request);
+        await publicClient.waitForTransactionReceipt({ hash });
+        console.log(`  record tx: ${hash}`);
+      } catch {
+        /* 不支持 record 或未到采样间隔，跳过 */
+      }
     }
   }
 
@@ -212,6 +278,8 @@ async function maybeDistribute(
 ): Promise<void> {
   const router = config.feeRouter;
   if (!router) return;
+  // 分账同样是写操作，默认关闭
+  if (!config.autoDistribute) return;
 
   const shares = (await publicClient.readContract({
     address: router,
@@ -236,7 +304,8 @@ async function maybeDistribute(
 }
 
 export async function run(config: KeeperConfig, clients: Clients) {
-  console.log(`AGIC keeper | vault=${config.vault} chain=${config.chainId} ${config.dryRun ? "DRY-RUN" : "LIVE"}`);
+  const modeLabel = config.dryRun ? `${config.mode.toUpperCase()}（不发交易）` : "AUTO（会执行调仓）";
+  console.log(`AGIC keeper | vault=${config.vault} chain=${config.chainId} ${modeLabel}`);
 
   for (;;) {
     try {
@@ -252,6 +321,8 @@ export async function run(config: KeeperConfig, clients: Clients) {
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  // 只读观测接口：默认开，方便后台随时查看采集到的池子表现
+  if (process.env.ADMIN !== "0") startAdminServer();
   const clients = createClients(config);
   await run(config, clients);
 }

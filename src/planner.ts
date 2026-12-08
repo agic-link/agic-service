@@ -37,21 +37,33 @@ export function plan(
 
   const targetIdle = (totalAssets * BigInt(policy.idleBufferBps)) / 10_000n;
   const allocatable = totalAssets > targetIdle ? totalAssets - targetIdle : 0n;
+  // 单池集中度上限：防止「年化最高的池吃掉全部资金」
+  const shareCap = (allocatable * BigInt(policy.maxSourceShareBps)) / 10_000n;
 
   const order = sources
     .map((source, index) => ({ index, eff: effectiveApyBps(source.apyBps, source.riskBps) }))
     .sort((a, b) => b.eff - a.eff);
 
   let remaining = allocatable;
+  let poolsLeft = order.filter(({ index }) => {
+    const source = sources[index];
+    return source !== undefined && !source.exitOnly;
+  }).length;
+
   for (const { index } of order) {
     const source = sources[index];
     const target = targets[index];
     if (!source || !target) continue;
     if (source.exitOnly || remaining <= 0n) continue;
 
-    const want = source.cap < remaining ? source.cap : remaining;
+    // 每个池至少允许拿到「剩余资金均分」的份额，否则池子太少时钱会大量闲置
+    const fair = poolsLeft > 0 ? remaining / BigInt(poolsLeft) : remaining;
+    const softCap = shareCap > fair ? shareCap : fair;
+    const limit = source.cap < softCap ? source.cap : softCap;
+    const want = limit < remaining ? limit : remaining;
     target.target = want;
     remaining -= want;
+    poolsLeft -= 1;
   }
 
   const bestEff = order[0]?.eff ?? 0;
@@ -70,7 +82,9 @@ export function plan(
 
     const gap = bestEff - target.effectiveApyBps;
     const capBreach = source.current > source.cap;
-    if (!source.exitOnly && !capBreach && gap < minApyDeltaBps) {
+    // 超过单池集中度上限的部分必须吐出来，否则最优池会因为「没有更好的池」而永远不撤
+    const overShare = policy.maxSourceShareBps < 10_000 && source.current > shareCap;
+    if (!source.exitOnly && !capBreach && !overShare && gap < minApyDeltaBps) {
       notes.push(`${source.label}: 与最优池仅差 ${gap}bps，不撤资`);
       continue;
     }

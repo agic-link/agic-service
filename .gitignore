@@ -8,6 +8,10 @@ dist/
 
 # keeper 的轮询状态快照，每轮都会变
 .keeper-state*.json
+# 观测日志 / 建议方案 / 各金库快照，都是运行时产物
+.keeper-*.json
+.keeper-*.jsonl
+.probe-*
 
 # 编辑器 / 系统
 .vscode/
