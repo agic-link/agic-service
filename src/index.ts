@@ -5,11 +5,24 @@ import { observedApyBps, onchainApyBps, prepareApyContext } from "./apy.js";
 import { probeDepositRoom } from "./capacity.js";
 import { createClients, type Clients } from "./chain.js";
 import { loadConfig, type KeeperConfig } from "./config.js";
+import { autoHalt, checkGuardrails, logAlerts, type GuardrailConfig } from "./monitor.js";
 import { plan } from "./planner.js";
 import { loadState, saveState } from "./state.js";
 import type { SourceState } from "./types.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 上一轮看到的 NAV，用来发现单轮跳变（进程内即可，不需要落盘） */
+let lastSeenTotalAssets: bigint | undefined;
+
+/** 护栏配置全部来自环境变量，没配就只做 fund 流向与闸门检查 */
+function guardrailConfig(config: KeeperConfig, operator?: Address): GuardrailConfig {
+  return {
+    expectedTreasury: config.feeRouter,
+    expectedOperator: operator,
+    maxAssetsJumpBps: Number(process.env.MAX_ASSETS_JUMP_BPS ?? 1_000),
+  };
+}
 
 async function tick(
   config: KeeperConfig,
@@ -17,6 +30,19 @@ async function tick(
   walletClient?: Clients["walletClient"],
 ): Promise<void> {
   const vault = config.vault;
+
+  // 先巡检护栏：私钥被盗后攻击者通常先改 treasury / 加恶意 source，这两项必须每轮盯住
+  const guard = await checkGuardrails(publicClient, vault, guardrailConfig(config, walletClient?.account?.address), lastSeenTotalAssets);
+  if (guard.alerts.length > 0) logAlerts(guard.alerts);
+  const critical = guard.alerts.some((alert) => alert.severity === "critical");
+  if (critical) {
+    if (process.env.AUTO_HALT !== "0") {
+      await autoHalt(publicClient, walletClient, vault, guard.alerts);
+    }
+    console.log("  发现严重异常，本轮不再调仓");
+    return;
+  }
+  lastSeenTotalAssets = guard.totalAssets;
 
   const [asset, totalAssets, accounted, registry, onchainSources] = await Promise.all([
     publicClient.readContract({ address: vault, abi: vaultAbi, functionName: "asset" }),
