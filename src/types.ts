@@ -15,6 +15,11 @@ export interface SourceState {
   apyBps: number;
   /** 风险权重，0-10000 */
   riskBps: number;
+  /**
+   * 未纳管：链上登记了但配置里没写（拼错地址 / 漏配）。
+   * 这种池子一律保持原样，不投也不撤，只报警，避免因为配置笔误把钱搬走。
+   */
+  unmanaged?: boolean;
 }
 
 export interface PlanCall {

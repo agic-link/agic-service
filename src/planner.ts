@@ -27,7 +27,8 @@ export function plan(
     address: source.address,
     label: source.label,
     current: source.current,
-    target: 0n,
+    // 未纳管的池子目标 = 现值：既不投也不撤
+    target: source.unmanaged ? source.current : 0n,
     effectiveApyBps: effectiveApyBps(source.apyBps, source.riskBps),
   }));
 
@@ -36,12 +37,16 @@ export function plan(
   }
 
   const targetIdle = (totalAssets * BigInt(policy.idleBufferBps)) / 10_000n;
-  const allocatable = totalAssets > targetIdle ? totalAssets - targetIdle : 0n;
+  // 未纳管的资金不参与分配，否则会把它当成「可重新配置的钱」
+  const held = sources.reduce((sum, source) => (source.unmanaged ? sum + source.current : sum), 0n);
+  const free = totalAssets > held ? totalAssets - held : 0n;
+  const allocatable = free > targetIdle ? free - targetIdle : 0n;
   // 单池集中度上限：防止「年化最高的池吃掉全部资金」
   const shareCap = (allocatable * BigInt(policy.maxSourceShareBps)) / 10_000n;
 
   const order = sources
     .map((source, index) => ({ index, eff: effectiveApyBps(source.apyBps, source.riskBps) }))
+    .filter(({ index }) => sources[index]?.unmanaged !== true)
     .sort((a, b) => b.eff - a.eff);
 
   let remaining = allocatable;
@@ -76,6 +81,7 @@ export function plan(
   for (const [index, source] of sources.entries()) {
     const target = targets[index];
     if (!target) continue;
+    if (source.unmanaged) continue;
 
     const delta = target.target - source.current;
     if (delta >= 0n) continue;
@@ -116,6 +122,7 @@ export function plan(
   for (const [index, source] of sources.entries()) {
     const target = targets[index];
     if (!target) continue;
+    if (source.unmanaged) continue;
 
     const delta = target.target - source.current;
     if (delta <= 0n) continue;

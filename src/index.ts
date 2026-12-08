@@ -107,6 +107,11 @@ async function tick(
     if (implausible) {
       console.log(`  ${label}: APY ${(rawApy / 100).toFixed(2)}% 超出合理范围，本轮按 0 计`);
     }
+    // 链上有、配置里没有：多半是地址写错或漏配。这种池子本轮完全不碰，只报警。
+    const unmanaged = known === undefined;
+    if (unmanaged) {
+      console.log(`  ⚠️ ${label}: 不在 SOURCES_JSON 里，本轮保持原样（不投不撤，请核对地址）`);
+    }
     if (room === 0n) console.log(`  ${label}: 上游已满，本轮不再存入`);
 
     sources.push({
@@ -118,6 +123,7 @@ async function tick(
       exitOnly,
       apyBps,
       riskBps: known?.riskBps ?? 5_000,
+      unmanaged,
     });
   }
 
