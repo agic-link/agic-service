@@ -1,29 +1,23 @@
 {
   "name": "agic-service",
-  "version": "1.0.0",
-  "description": "agic service",
-  "main": "src/index.js",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AGIC rebalancing keeper",
   "scripts": {
-    "start": "node src/index.js",
-    "prod": "NODE_ENV=prod node src/index.js"
+    "dev": "tsx src/index.ts --once",
+    "start": "tsx src/index.ts --execute",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
   },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/agic-link/agic-service.git"
-  },
-  "author": "EndOfMaster",
-  "license": "MIT",
-  "bugs": {
-    "url": "https://github.com/agic-link/agic-service/issues"
-  },
-  "homepage": "https://github.com/agic-link/agic-service#readme",
   "dependencies": {
-    "body-parser": "^1.19.0",
-    "decimal.js": "^10.2.0",
-    "express": "^4.17.1",
-    "mongoose": "^5.9.28",
-    "process": "^0.11.10",
-    "web3": "1.3.5",
-    "tunnel-ssh": "4.1.3"
+    "dotenv": "^16.4.5",
+    "viem": "^2.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
   }
 }

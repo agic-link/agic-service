@@ -1,7 +1,0 @@
-node_modules
-.idea
-.dockerignore
-.git
-README.md
-.gradle
-build.gradle
